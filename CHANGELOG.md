@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Fixed
+
+- Price the literal after a match against its match byte in the normal encoder mode. This improves the compression
+  ratio slightly. Thanks @lightrock (#154)
+
 ## 0.26.0 - 2026-11-25
 
 ### Added
