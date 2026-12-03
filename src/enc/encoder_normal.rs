@@ -287,7 +287,9 @@ impl NormalEncoderMode {
 
                 // Literal
                 let cur_byte = encoder.lz.get_byte(len as _, 0);
-                let match_byte = encoder.lz.get_byte_backward(0); // lz.getByte(len, len)
+                let match_byte = encoder
+                    .lz
+                    .get_byte(len as _, self.opts[self.opt_cur].reps[rep] + 1);
                 let prev_byte = encoder.lz.get_byte(len as _, 1);
                 price += encoder.literal_encoder.get_price(
                     encoder,
@@ -386,7 +388,7 @@ impl NormalEncoderMode {
 
                 // Literal
                 let cur_byte = encoder.lz.get_byte(len as _, 0) as u32;
-                let match_byte = encoder.lz.get_byte_backward(0) as u32; // lz.getByte(len, len)
+                let match_byte = encoder.lz.get_byte(len as _, dist + 1) as u32;
                 let prev_byte = encoder.lz.get_byte(len as _, 1) as u32;
                 let mut price = match_and_len_price
                     + encoder.literal_encoder.get_price(

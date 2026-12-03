@@ -106,6 +106,39 @@ fn issue_94() {
     assert!(decompressed.as_slice() == data);
 }
 
+/// Issue: Encoder: Incorrect matched-literal reference byte in compound-match price calculations
+///
+/// https://github.com/hasenbanck/lzma-rust2/issues/154
+#[test]
+fn issue_154() {
+    // A random walk of 16 bit samples. The literal after a match is often close to its match byte.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut sample = 0i32;
+    let mut data = Vec::new();
+    for _ in 0..100_000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        sample += (seed % 7) as i32 - 3;
+        data.extend_from_slice(&(sample as i16).to_le_bytes());
+    }
+
+    let options = Lzma2Options::with_preset(6);
+    let dict_size = options.lzma_options.dict_size;
+
+    let mut compressed = Vec::new();
+    let mut writer = Lzma2Writer::new(&mut compressed, options);
+    writer.write_all(&data).unwrap();
+    writer.finish().unwrap();
+
+    let mut uncompressed = Vec::new();
+    let mut reader = Lzma2Reader::new(compressed.as_slice(), dict_size, None);
+    reader.read_to_end(&mut uncompressed).unwrap();
+
+    assert!(uncompressed == data);
+    assert!(compressed.len() < 56_500, "size {} bytes", compressed.len());
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
