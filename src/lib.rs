@@ -201,6 +201,25 @@ fn set_error(
     shutdown_flag.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Checks if an encoder worker should go on, returning `false` when the pool shuts down.
+/// Requested cancellation returns an error carrying `EncoderCancelled`.
+#[cfg(feature = "std")]
+fn should_continue(
+    shutdown_flag: &std::sync::atomic::AtomicBool,
+    cancellation: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<bool> {
+    if shutdown_flag.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(false);
+    }
+    if cancellation
+        .as_ref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return Err(Error::other(EncoderCancelled));
+    }
+    Ok(true)
+}
+
 #[derive(Clone)]
 pub(crate) struct LzmaCoder {
     pub(crate) pos_mask: u32,

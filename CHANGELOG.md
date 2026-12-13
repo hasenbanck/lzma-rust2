@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- Add `set_cancellation` to `XzWriterMt` and `LzipWriterMt` to stop the compression early, reported as
+  `EncoderCancelled`.
+
+### Fixed
+
+- Stop the workers of `XzWriterMt` and `LzipWriterMt` in the middle of a block or member when the writer is dropped or
+  fails, instead of finishing it first.
+
 ## 0.26.1 - 2026-12-11
 
 ### Fixed
