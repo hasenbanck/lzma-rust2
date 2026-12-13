@@ -11,8 +11,7 @@ use std::{
 
 use super::Lzma2Writer;
 use crate::{
-    AutoFinish, AutoFinisher, ByteWriter, EncoderCancelled, Lzma2Options, error_invalid_input,
-    set_error,
+    AutoFinish, AutoFinisher, ByteWriter, Lzma2Options, error_invalid_input, set_error,
     work_pool::{WorkPool, WorkPoolConfig},
     work_queue::WorkerHandle,
 };
@@ -80,7 +79,8 @@ impl<W: Write> Lzma2WriterMt<W> {
     /// writing input returns [`io::ErrorKind::InvalidInput`] and keeps the existing flag.
     ///
     /// Setting the flag to `true` requests cancellation. Cancellation returns an I/O
-    /// error carrying [`EncoderCancelled`] and stops the writer permanently.
+    /// error carrying [`EncoderCancelled`](crate::EncoderCancelled) and stops the writer
+    /// permanently.
     pub fn set_cancellation(&mut self, flag: Arc<AtomicBool>) -> io::Result<()> {
         if !self.current_work_unit.is_empty() || self.work_pool.next_index_to_dispatch() != 0 {
             return Err(error_invalid_input(
@@ -294,18 +294,7 @@ fn encode_work_unit<W: Write>(
         progress,
     } = work_unit;
 
-    let should_continue = || {
-        if shutdown_flag.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-        if cancellation
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
-            return Err(io::Error::other(EncoderCancelled));
-        }
-        Ok(true)
-    };
+    let should_continue = || crate::should_continue(shutdown_flag, &cancellation);
     if !should_continue()? {
         return Ok(None);
     }
@@ -359,6 +348,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::EncoderCancelled;
 
     const DEADLINE: Duration = Duration::from_secs(5);
 

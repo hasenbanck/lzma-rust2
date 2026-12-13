@@ -11,7 +11,7 @@ use std::{
 
 use super::{LzipOptions, LzipWriter};
 use crate::{
-    AutoFinish, AutoFinisher, error_invalid_input, set_error,
+    AutoFinish, AutoFinisher, error_invalid_input, set_error, should_continue,
     work_pool::{WorkPool, WorkPoolConfig},
     work_queue::WorkerHandle,
 };
@@ -21,6 +21,7 @@ use crate::{
 struct WorkUnit {
     data: Vec<u8>,
     options: LzipOptions,
+    cancellation: Option<Arc<AtomicBool>>,
     #[cfg(target_has_atomic = "64")]
     progress: Option<Arc<AtomicU64>>,
 }
@@ -34,6 +35,7 @@ pub struct LzipWriterMt<W: Write> {
     work_pool: WorkPool<WorkUnit, Vec<u8>>,
     current_chunk: Cursor<Vec<u8>>,
     pending_write_data: Vec<u8>,
+    cancellation: Option<Arc<AtomicBool>>,
     #[cfg(target_has_atomic = "64")]
     progress: Option<Arc<AtomicU64>>,
 }
@@ -69,9 +71,29 @@ impl<W: Write> LzipWriterMt<W> {
             ),
             current_chunk: Cursor::new(Vec::new()),
             pending_write_data: Vec::new(),
+            cancellation: None,
             #[cfg(target_has_atomic = "64")]
             progress: None,
         })
+    }
+
+    /// Sets a shared cancellation flag before writing input.
+    ///
+    /// The flag can be replaced before writing input. Calling this method after
+    /// writing input returns [`io::ErrorKind::InvalidInput`] and keeps the existing flag.
+    ///
+    /// Setting the flag to `true` requests cancellation. Cancellation returns an I/O
+    /// error carrying [`EncoderCancelled`](crate::EncoderCancelled) and stops the writer
+    /// permanently.
+    pub fn set_cancellation(&mut self, flag: Arc<AtomicBool>) -> io::Result<()> {
+        if !self.current_work_unit.is_empty() || self.work_pool.next_index_to_dispatch() != 0 {
+            return Err(error_invalid_input(
+                "cancellation must be configured before writing input",
+            ));
+        }
+        self.work_pool.set_cancellation(Arc::clone(&flag));
+        self.cancellation = Some(flag);
+        Ok(())
     }
 
     /// Sets a shared counter for the uncompressed bytes passed to the encoder.
@@ -118,6 +140,7 @@ impl<W: Write> LzipWriterMt<W> {
             Ok(WorkUnit {
                 data,
                 options: single_member_options.clone(),
+                cancellation: self.cancellation.clone(),
                 #[cfg(target_has_atomic = "64")]
                 progress: self.progress.clone(),
             })
@@ -240,29 +263,12 @@ fn worker_thread_logic(
             }
         };
 
-        let mut compressed_buffer = Vec::new();
-
-        let mut writer = LzipWriter::new(&mut compressed_buffer, work_unit.options);
-        // Feed the encoder 64 KiB at a time, like `Lzma2WriterMt`, so that progress rises
-        // while the work unit is encoded. The compressed output is the same as a single write.
-        let mut chunks = work_unit.data.chunks(64 * 1024);
-        let write_result = chunks.try_for_each(|chunk| -> io::Result<()> {
-            writer.write_all(chunk)?;
-            #[cfg(target_has_atomic = "64")]
-            if let Some(progress) = &work_unit.progress {
-                progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        let result = match encode_work_unit(work_unit, &shutdown_flag, Vec::new()) {
+            Ok(Some(result)) => result,
+            Ok(None) => {
+                active_workers.fetch_sub(1, Ordering::Release);
+                return;
             }
-            Ok(())
-        });
-        let result = match write_result {
-            Ok(_) => match writer.finish() {
-                Ok(_) => compressed_buffer,
-                Err(error) => {
-                    active_workers.fetch_sub(1, Ordering::Release);
-                    set_error(error, &error_store, &shutdown_flag);
-                    return;
-                }
-            },
             Err(error) => {
                 active_workers.fetch_sub(1, Ordering::Release);
                 set_error(error, &error_store, &shutdown_flag);
@@ -277,6 +283,44 @@ fn worker_thread_logic(
 
         active_workers.fetch_sub(1, Ordering::Release);
     }
+}
+
+/// Encode a work unit, returning `None` when the pool shuts down.
+/// Requested cancellation returns an error carrying `EncoderCancelled`.
+fn encode_work_unit<W: Write>(
+    work_unit: WorkUnit,
+    shutdown_flag: &AtomicBool,
+    inner: W,
+) -> io::Result<Option<W>> {
+    let WorkUnit {
+        data,
+        options,
+        cancellation,
+        #[cfg(target_has_atomic = "64")]
+        progress,
+    } = work_unit;
+
+    if !should_continue(shutdown_flag, &cancellation)? {
+        return Ok(None);
+    }
+    let mut writer = LzipWriter::new(inner, options);
+    // Feed the encoder 64 KiB at a time, so that progress rises and a stop is noticed while the
+    // work unit is encoded. The compressed output is the same as a single write.
+    for chunk in data.chunks(64 * 1024) {
+        if !should_continue(shutdown_flag, &cancellation)? {
+            return Ok(None);
+        }
+        writer.write_all(chunk)?;
+        #[cfg(target_has_atomic = "64")]
+        if let Some(progress) = &progress {
+            progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+        }
+    }
+    // Only the encoder's small lookahead is left to encode after this check.
+    if !should_continue(shutdown_flag, &cancellation)? {
+        return Ok(None);
+    }
+    writer.finish().map(Some)
 }
 
 impl<W: Write> Write for LzipWriterMt<W> {
@@ -300,5 +344,75 @@ impl<W: Write> Write for LzipWriterMt<W> {
 impl<W: Write> AutoFinish for LzipWriterMt<W> {
     fn finish_ignore_error(self) {
         let _ = self.finish();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EncoderCancelled;
+
+    /// Raises its flag on the first write, when most of the input is not encoded yet.
+    struct StoppingSink {
+        flag: Arc<AtomicBool>,
+        bytes_written: usize,
+    }
+
+    impl Write for StoppingSink {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            self.flag.store(true, Ordering::Release);
+            self.bytes_written += input.len();
+            Ok(input.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_active_worker_encoding() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut sink = StoppingSink {
+            flag: Arc::clone(&flag),
+            bytes_written: 0,
+        };
+        let error = encode_work_unit(work_unit(Some(flag)), &AtomicBool::new(false), &mut sink)
+            .err()
+            .expect("worker ignored cancellation");
+        assert!(error.get_ref().unwrap().is::<EncoderCancelled>());
+        assert!(sink.bytes_written < 256 * 1024);
+    }
+
+    #[test]
+    fn shutdown_stops_active_worker_without_reporting_cancellation() {
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let mut sink = StoppingSink {
+            flag: Arc::clone(&shutdown_flag),
+            bytes_written: 0,
+        };
+        let result = encode_work_unit(work_unit(None), &shutdown_flag, &mut sink).unwrap();
+        assert!(result.is_none());
+        assert!(sink.bytes_written < 256 * 1024);
+    }
+
+    /// 512 KiB of input that does not compress.
+    fn work_unit(cancellation: Option<Arc<AtomicBool>>) -> WorkUnit {
+        let mut state = 0x1234_5678_u32;
+        let data = (0..512 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        WorkUnit {
+            data,
+            options: LzipOptions::with_preset(1),
+            cancellation,
+            #[cfg(target_has_atomic = "64")]
+            progress: None,
+        }
     }
 }
