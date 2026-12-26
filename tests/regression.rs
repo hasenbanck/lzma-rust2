@@ -1204,3 +1204,47 @@ fn xz_uncompressed_size_rejects_index_records_past_the_index() {
     assert!(result.unwrap().is_err());
     assert!(peak < 1 << 20, "peak {peak} bytes");
 }
+
+/// The input ends inside the header of the first LZMA chunk. The read after the error never
+/// returned.
+#[test]
+fn lzma2_reader_repeats_the_error_of_a_header_cut_short() {
+    let input = [1, 0, 0, 0x55, 0xC0, 0, 110];
+    for length in 6..=input.len() {
+        let mut reader = Lzma2Reader::new(&input[..length], 256, None);
+        for _ in 0..3 {
+            let error = reader.read(&mut [0; 512]).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+    }
+}
+
+/// The first report is the error of the source itself, with its payload. Later ones repeat its
+/// kind and message.
+#[test]
+fn lzma2_reader_passes_the_error_of_its_source_on() {
+    #[derive(Debug)]
+    struct SourceError;
+
+    impl std::fmt::Display for SourceError {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("source failed")
+        }
+    }
+
+    impl std::error::Error for SourceError {}
+
+    struct FailingSource;
+
+    impl Read for FailingSource {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other(SourceError))
+        }
+    }
+
+    let mut reader = Lzma2Reader::new(FailingSource, 4096, None);
+    let error = reader.read(&mut [0; 16]).unwrap_err();
+    assert!(error.get_ref().unwrap().is::<SourceError>());
+    let error = reader.read(&mut [0; 16]).unwrap_err();
+    assert_eq!(error.to_string(), "source failed");
+}
