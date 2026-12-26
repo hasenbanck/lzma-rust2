@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use lzma_rust2::{XzOptions, XzReader, XzReaderMt, XzWriterMt};
+use lzma_rust2::{FilterType, XzOptions, XzReader, XzReaderMt, XzWriterMt};
 
 static EXECUTABLE: &str = "tests/data/executable.exe";
 static PG100: &str = "tests/data/pg100.txt";
@@ -476,4 +476,45 @@ fn progress_cannot_be_set_after_writing_input() {
         .set_progress(Arc::new(AtomicU64::new(0)))
         .unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+fn round_trip_with_pre_filter(filter: FilterType, property: u32, path: &str) {
+    let data = std::fs::read(path).unwrap();
+    let data = &data[..data.len().min(512 * 1024)];
+    let mut options = XzOptions::with_preset(1);
+    // Several blocks, so that a filter that does not start over in each of them is noticed.
+    options.lzma_options.dict_size = 1 << 16;
+    options.set_block_size(NonZeroU64::new(1 << 17));
+    options.prepend_pre_filter(filter, property);
+
+    let mut writer = XzWriterMt::new(Vec::new(), options, 2).unwrap();
+    writer.write_all(data).unwrap();
+    let compressed = writer.finish().unwrap();
+
+    let mut uncompressed = Vec::new();
+    XzReader::new(compressed.as_slice(), false)
+        .read_to_end(&mut uncompressed)
+        .unwrap();
+    assert!(uncompressed == data, "{filter:?}: XzReader");
+
+    let mut uncompressed = Vec::new();
+    liblzma::read::XzDecoder::new(compressed.as_slice())
+        .read_to_end(&mut uncompressed)
+        .unwrap();
+    assert!(uncompressed == data, "{filter:?}: liblzma");
+}
+
+#[test]
+fn pre_filter_bcj_x86_is_applied_in_every_block() {
+    round_trip_with_pre_filter(FilterType::BcjX86, 0, "tests/data/wget-x86");
+}
+
+#[test]
+fn pre_filter_bcj_arm64_is_applied_in_every_block() {
+    round_trip_with_pre_filter(FilterType::BcjArm64, 0, "tests/data/wget-arm64");
+}
+
+#[test]
+fn pre_filter_delta_is_applied_in_every_block() {
+    round_trip_with_pre_filter(FilterType::Delta, 4, PG100);
 }

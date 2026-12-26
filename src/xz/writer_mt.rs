@@ -11,11 +11,11 @@ use std::{
 
 use super::{
     CheckType, ChecksumCalculator, IndexRecord, add_padding, write_xz_block_header, write_xz_index,
-    write_xz_stream_footer, write_xz_stream_header,
+    write_xz_stream_footer, write_xz_stream_header, writer::FilterWriter,
 };
 use crate::{
-    AutoFinish, AutoFinisher, Lzma2Options, Result, XzOptions,
-    enc::{Lzma2Writer, LzmaOptions},
+    AutoFinish, AutoFinisher, CountingWriter, Result, XzOptions,
+    enc::LzmaOptions,
     error_invalid_input,
     filter::{FilterConfig, FilterType},
     set_error, should_continue,
@@ -28,6 +28,8 @@ use crate::{
 struct WorkUnit {
     uncompressed_data: Vec<u8>,
     lzma_options: LzmaOptions,
+    /// The pre-filters that run before LZMA2. They start over in every block.
+    filters: Vec<FilterConfig>,
     check_type: CheckType,
     cancellation: Option<Arc<AtomicBool>>,
     #[cfg(target_has_atomic = "64")]
@@ -198,6 +200,7 @@ impl<W: Write> XzWriterMt<W> {
             Ok(WorkUnit {
                 uncompressed_data: data,
                 lzma_options: self.options.lzma_options.clone(),
+                filters: self.options.filters.clone(),
                 check_type: self.options.check_type,
                 cancellation: self.cancellation.clone(),
                 #[cfg(target_has_atomic = "64")]
@@ -414,6 +417,7 @@ fn encode_work_unit<W: Write>(
     let WorkUnit {
         uncompressed_data,
         lzma_options,
+        mut filters,
         check_type,
         cancellation,
         #[cfg(target_has_atomic = "64")]
@@ -423,12 +427,14 @@ fn encode_work_unit<W: Write>(
     if !should_continue(shutdown_flag, &cancellation)? {
         return Ok(None);
     }
-    let options = Lzma2Options {
-        lzma_options,
-        ..Default::default()
-    };
+    // The same chain as in the block header and in the single-threaded writer.
+    filters.push(FilterConfig {
+        filter_type: FilterType::Lzma2,
+        property: 0,
+    });
     let mut checksum_calculator = ChecksumCalculator::new(check_type);
-    let mut writer = Lzma2Writer::new(inner, options);
+    let mut writer =
+        FilterWriter::create_filter_chain(CountingWriter::new(inner), &filters, &lzma_options)?;
     // Feed the encoder 64 KiB at a time, so that progress rises and a stop is noticed while the
     // work unit is encoded. The compressed output is the same as a single write.
     for chunk in uncompressed_data.chunks(64 * 1024) {
@@ -446,7 +452,7 @@ fn encode_work_unit<W: Write>(
     if !should_continue(shutdown_flag, &cancellation)? {
         return Ok(None);
     }
-    let inner = writer.finish()?;
+    let inner = writer.finish()?.inner;
     Ok(Some((inner, checksum_calculator.finalize_to_bytes())))
 }
 
@@ -537,6 +543,7 @@ mod tests {
         WorkUnit {
             uncompressed_data: data,
             lzma_options: LzmaOptions::with_preset(1),
+            filters: Vec::new(),
             check_type: CheckType::Crc64,
             cancellation,
             #[cfg(target_has_atomic = "64")]
