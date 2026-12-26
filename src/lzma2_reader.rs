@@ -8,7 +8,7 @@ use super::{
     range_dec::{RangeDecoder, RangeDecoderBuffer},
 };
 use crate::{
-    ByteReader, DICT_SIZE_MIN,
+    ByteReader, DICT_SIZE_MIN, StickyError,
     filter::{FilterConfig, StreamFilter},
     is_out_of_memory,
     lzma_reader::{InputEnd, Limits, LzmaCore, RC_INIT_SIZE},
@@ -46,6 +46,7 @@ pub struct Lzma2Reader<R> {
     need_dict_reset: bool,
     need_props: bool,
     end_reached: bool,
+    failure: Option<StickyError>,
 }
 
 /// Calculates the memory usage in KiB required for LZMA2 decompression.
@@ -144,6 +145,7 @@ impl<R: Read> Lzma2Reader<R> {
             need_dict_reset: !has_preset,
             need_props: true,
             end_reached: false,
+            failure: None,
         }
     }
 
@@ -216,18 +218,8 @@ impl<R: Read> Lzma2Reader<R> {
         self.lzma = Some(decode_lzma2_props(props)?);
         Ok(())
     }
-}
 
-impl<R: Read> Read for Lzma2Reader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> crate::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        if self.end_reached {
-            return Ok(0);
-        }
-
+    fn read_decode(&mut self, buf: &mut [u8]) -> crate::Result<usize> {
         self.lz.ensure_capacity()?;
 
         let mut size = 0;
@@ -265,6 +257,26 @@ impl<R: Read> Read for Lzma2Reader<R> {
         }
 
         Ok(size)
+    }
+}
+
+impl<R: Read> Read for Lzma2Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> crate::Result<usize> {
+        if buf.is_empty() || self.end_reached {
+            return Ok(0);
+        }
+        if let Some(failure) = self.failure.as_ref() {
+            return Err(failure.report());
+        }
+
+        let result = self.read_decode(buf);
+        if let Err(error) = &result {
+            // The chunk or its header may be half read, so decoding cannot go
+            // on from here. The caller gets the error itself this time, which
+            // may have a payload that `StickyError` does not keep.
+            self.failure = Some(StickyError::of(error));
+        }
+        result
     }
 }
 

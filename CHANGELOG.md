@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Apply the pre-filters in `XzWriterMt`. They were named in the block headers but not applied to the data, so the stream
   could not be decoded.
+- Report the error of an `Lzma2Reader` again on every later read. Reading on after an input that ended inside the header
+  of its first LZMA chunk never returned.
 
 ## 0.27.0 - 2026-12-20
 
